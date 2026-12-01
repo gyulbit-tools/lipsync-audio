@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+"""Lip-sync audio windows (rules from Seedance experiments; other models unverified).
+
+Cuts per-shot vocal windows for lip-sync models (Seedance, Kling, ...), following this song-window rule:
+- open the window in silence 0.5-1.0 s before the first word (default 0.7 s),
+- window length is an integer number of seconds equal to the generation length (4-15 s),
+- everything outside the shot's line is muted with a 20 ms fade.
+
+The line of a shot is the sound inside its given [start, end). A boundary may move outward only to the
+edge of the same continuous sound that crosses it, at most --search away, and never into another shot's
+given range. Sound that ended before start or starts after end is outside the line. Volume alone cannot
+tell two lines apart inside continuous sound, so there the given time is the cut.
+
+Time is the decoded sample number divided by the sample rate. The first audio track is decoded once, by
+one ffmpeg call, to 16-bit samples at the track's sample rate and channel count, and kept in memory. The
+sound analysis, the plan, the warnings and the render all work on those sample numbers, so every number
+in the JSON is the sample the render uses. A given time t means the first sample at or after t.
+
+Standard library + ffmpeg/ffprobe on PATH only.
+"""
+import argparse
+import array
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import wave
+from fractions import Fraction
+
+MIN_LEN = 4
+MAX_LEN = 15
+LEAD_MIN = 0.5
+LEAD_MAX = 1.0
+LEAD_MARGIN = 0.05  # gap kept between the window start and the end of the previous sound (none when there is no previous sound, except for a NO_SOUND shot, which keeps it), when there is room
+TAIL_TRIM = 0.001   # the --tail may be cut by up to this much to keep the window one second shorter
+# silencedetect stores 10^(dB/20) * INT16_MAX in an int16 (truncated) and calls a sample silent when it is
+# strictly between -noise and noise; the same rule keeps the sound intervals identical to the sample.
+FULL_SCALE = 32767
+BLOCK = 4096        # frames per block in the sound scan
+# The first audio track only; probe_format reads the same track.
+AUDIO_MAP = ["-map", "0:a:0"]
+
+
+class InputError(Exception):
+    pass
+
+
+def find_tool(name):
+    path = shutil.which(name)
+    if not path:
+        raise InputError(f"{name} not found on PATH")
+    return path
+
+
+def run(cmd):
+    """Run a command; return (stdout bytes, stderr text). A non-zero exit raises RuntimeError."""
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    err = proc.stderr.decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+        raise RuntimeError(f"{os.path.basename(cmd[0])} failed ({proc.returncode}): "
+                           f"{lines[-1][:300] if lines else 'no message'}")
+    return proc.stdout, err
+
+
+def probe_format(ffprobe, path):
+    """Sample rate and channel count of the first audio track (its first frames)."""
+    out, _ = run([ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=sample_rate,channels",
+                  "-of", "default=noprint_wrappers=1", path])
+    info = dict(ln.split("=", 1) for ln in out.decode("utf-8", "replace").splitlines() if "=" in ln)
+    try:
+        rate, channels = int(info["sample_rate"]), int(info["channels"])
+    except (KeyError, ValueError):
+        raise InputError(f"cannot read the sample rate and channels of {path}")
+    if rate <= 0 or channels <= 0:
+        raise InputError(f"cannot read the sample rate and channels of {path}")
+    return rate, channels
+
+
+def decode(ffmpeg, path, rate, channels):
+    """All samples of the first audio track as interleaved 16-bit integers. ffmpeg resamples and remixes to
+    the fixed rate and channel count, so a format change inside the track keeps its real duration. Timestamps
+    are not used: sample N is time N / rate. Returns (samples, decoding error lines)."""
+    raw, err = run([ffmpeg, "-hide_banner", "-nostats", "-v", "error", "-i", path] + AUDIO_MAP +
+                   ["-ac", str(channels), "-ar", str(rate), "-f", "s16le", "-c:a", "pcm_s16le", "-"])
+    # With -v error every stderr line is a decoding error. ffmpeg can print one and still exit 0, either
+    # after it dropped the samples of damaged frames (every later time shifts) or after it only skipped
+    # trailing junk (nothing is lost, e.g. an MP3 with junk bytes at the end). The lines cannot tell the two
+    # apart, so the caller reports them as a warning and does not stop.
+    lines = [ln.strip() for ln in err.splitlines() if ln.strip()]
+    pcm = array.array("h")
+    pcm.frombytes(raw[:len(raw) - len(raw) % (2 * channels)])
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    return pcm, lines
+
+
+def decode_warning(name, path, lines):
+    """The DECODE_ERRORS warning for the stderr lines of one decode, or None."""
+    if not lines:
+        return None
+    shown = "; ".join(ln[:200] for ln in lines[:3])
+    more = f" (+{len(lines) - 3} more)" if len(lines) > 3 else ""
+    return {"code": "DECODE_ERRORS",
+            "message": f"ffmpeg reported {len(lines)} decoding error line(s) for the {name} {os.path.basename(path)}: "
+                       f"{shown}{more}. Samples may be missing, which would shift every later time; "
+                       f"check the file (re-export it if the times are off)"}
+
+
+def at_sample(t, rate):
+    """First sample at or after time t, exact for the decimal t was written as."""
+    return math.ceil(Fraction(repr(t)) * rate)
+
+
+def n_samples(d, rate):
+    """Number of samples nearest to duration d."""
+    return round(Fraction(repr(d)) * rate)
+
+
+def max_samples(d, rate):
+    """Longest whole number of samples that does not exceed duration d (for a maximum such as --search)."""
+    return math.floor(Fraction(repr(d)) * rate)
+
+
+def min_samples(d, rate):
+    """Shortest whole number of samples that is not shorter than duration d (for a minimum such as
+    --min-silence)."""
+    return math.ceil(Fraction(repr(d)) * rate)
+
+
+def _loud(seg, thr):
+    return bool(seg) and (max(seg) >= thr or min(seg) <= -thr)
+
+
+def _edge_loud(blk, thr, last):
+    """Index of the first (or last) sample of blk with |x| >= thr; blk has one. Stepping is faster here than
+    halving with max/min, because in a vocal the edge sample is usually near the block edge."""
+    order = range(len(blk) - 1, -1, -1) if last else range(len(blk))
+    return next(k for k in order if blk[k] >= thr or blk[k] <= -thr)
+
+
+def _noise_threshold(noise_db):
+    return math.floor(FULL_SCALE * 10 ** (max(-400.0, min(noise_db, 400.0)) / 20))
+
+
+def find_sounds(pcm, channels, rate, noise_db, min_silence):
+    """Sound intervals [a, b) in frames, with silencedetect's meaning: a frame is silent when every channel's
+    sample is below the threshold (see FULL_SCALE), a silence is a run of at least min_silence of silent
+    frames, and sound is everything else (so a silent run shorter than min_silence is part of the sound)."""
+    total = len(pcm) // channels
+    thr = _noise_threshold(noise_db)  # |x| >= thr is not silent
+    need = max(1, min_samples(min_silence, rate))
+    # A silent run inside one block is shorter than the block, so a block of at most `need` frames can only
+    # hold silences that reach its edges; the loud blocks' first and last loud frames find them all.
+    step = max(1, min(BLOCK, need)) * channels
+    loud = []
+    for base in range(0, total * channels, step):
+        blk = pcm[base:base + step]
+        if not _loud(blk, thr):
+            continue
+        loud.append(((base + _edge_loud(blk, thr, False)) // channels, (base + _edge_loud(blk, thr, True)) // channels))
+    silences = []
+    prev = -1  # last loud frame so far
+    for first, last in loud:
+        if first - (prev + 1) >= need:
+            silences.append((prev + 1, first))
+        prev = last
+    if total - (prev + 1) >= need:
+        silences.append((prev + 1, total))
+    sounds = []
+    t = 0
+    for a, b in silences:
+        if a > t:
+            sounds.append((t, a))
+        t = b
+    if total > t:
+        sounds.append((t, total))
+    return sounds
+
+
+def has_sound(sounds, x, y):
+    """True if any sound interval shares a frame with [x, y)."""
+    return y > x and any(a < y and b > x for a, b in sounds)
+
+
+def clip_sounds(sounds, x, y):
+    """The parts of the sound intervals inside [x, y)."""
+    return [(max(a, x), min(b, y)) for a, b in sounds if a < y and b > x]
+
+
+def intersect_parts(parts, x, y):
+    """The parts of `parts` inside [x, y)."""
+    return [(max(p, x), min(q, y)) for p, q in parts if min(q, y) > max(p, x)]
+
+
+def span(a, b, rate):
+    """[a, b) in ms, start rounded down and end rounded up, so a part of one sample still shows a length."""
+    return f"{(a * 1000 // rate) / 1000:.3f}-{(-(-b * 1000 // rate)) / 1000:.3f}s"
+
+
+def fmt_parts(parts, rate, limit=4):
+    if not parts:
+        return "none"
+    text = ", ".join(span(a, b, rate) for a, b in parts[:limit])
+    return text + (f" (+{len(parts) - limit} more)" if len(parts) > limit else "")
+
+
+def starts_in(sounds, x, y):
+    """Start frames of the sounds that begin strictly inside (x, y)."""
+    return [a for a, _ in sounds if x < a < y]
+
+
+def safe_id(raw):
+    # File-name part of a shot id: ASCII letters, digits, "_", "-" and Hangul syllables (U+AC00-U+D7A3) are
+    # kept; every other character, including other non-ASCII scripts and the middle dot, becomes "_".
+    # The "id" field in the JSON report keeps the original text.
+    text = str(raw).replace("·", "_")
+    text = re.sub(r"[^0-9A-Za-z_\-가-힣]", "_", text)
+    return text or "shot"
+
+
+def finite_number(value, what):
+    # A JSON boolean or string is not a time: float() would turn true into 1.0 and "3" into 3.0.
+    # float() fails with TypeError (not a number), ValueError (bad text) or OverflowError (int too large).
+    if isinstance(value, (bool, str)):
+        raise InputError(f"{what} must be a finite number (got {str(value)[:40]!r})")
+    try:
+        x = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise InputError(f"{what} must be a finite number (got {str(value)[:40]!r})")
+    if not math.isfinite(x):
+        raise InputError(f"{what} must be a finite number (got {value!r})")
+    return x
+
+
+def load_shots(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        raise InputError(f"cannot read shots JSON: {exc}")
+    shots = data.get("shots") if isinstance(data, dict) else data
+    if not isinstance(shots, list) or not shots:
+        raise InputError("shots JSON must be a non-empty list or {\"shots\": [...]}")
+    seen = {}
+    result = []
+    for i, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            raise InputError(f"shot #{i} is not an object")
+        sid = shot.get("id", f"shot{i + 1:02d}")
+        if "start" not in shot or "end" not in shot:
+            raise InputError(f"shot {sid}: start and end (seconds) are required numbers")
+        start = finite_number(shot["start"], f"shot {sid}: start")
+        end = finite_number(shot["end"], f"shot {sid}: end")
+        if start < 0 or end <= start:
+            raise InputError(f"shot {sid}: need 0 <= start < end (got {start}, {end})")
+        fid = safe_id(sid)
+        # Windows file names ignore case: "A" and "a" would write the same file.
+        if fid.casefold() in seen:
+            previous = seen[fid.casefold()]
+            if str(previous).casefold() == str(sid).casefold():
+                raise InputError(f"duplicate shot id {sid} (file names ignore case)")
+            raise InputError(f"shot ids {previous!r} and {sid!r} collide at file name {fid}_vocal.wav")
+        seen[fid.casefold()] = sid
+        lead = shot.get("lead")
+        if lead is not None:
+            lead = finite_number(lead, f"shot {sid}: lead")
+            if lead < 0:
+                raise InputError(f"shot {sid}: lead must be >= 0 (got {lead})")
+        result.append({"id": str(sid), "file_id": fid, "start": start, "end": end, "lead": lead})
+    return result
+
+
+def warn(warnings, code, message):
+    warnings.append({"code": code, "message": message})
+
+
+def covering_shots(others, x, y):
+    """Other shots whose given range shares a frame with [x, y)."""
+    return [o for o in others if o["E"] > o["S"] and o["S"] < y and o["E"] > x]
+
+
+def plan_shot(shot, sounds, total, rate, cfg, others=()):
+    """Plan one window in frames. Decisions come first (first sound, line end, lead, length, audible part);
+    the warnings are then written from those final frame numbers, so a warning describes the rendered
+    window."""
+    w = []
+    S, E = shot["S"], shot["E"]
+    search = cfg["search"]
+    sec = lambda i: i / rate  # noqa: E731
+    if shot["lead"] is not None:
+        lead_sec, lead_req = shot["lead"], shot["lead_n"]
+    else:
+        lead_sec, lead_req = cfg["lead_sec"], cfg["lead"]
+
+    # 1. first sound of the line (onset). Sound that ended before start belongs to an earlier line.
+    if S > total:
+        raise InputError(f"shot {shot['id']}: start {shot['start']} is past the end of the stem ({sec(total):.2f}s)")
+    no_sound = False
+    ambiguous = None
+    cross = next(((a, b) for a, b in sounds if a <= S < b), None) if E > S else None
+    if E <= S:
+        onset = S
+        no_sound = True
+        warn(w, "NO_SOUND", f"the range {shot['start']}-{shot['end']}s holds no sample at {rate} Hz")
+    elif cross and cross[0] == S:
+        onset = S
+    elif cross:
+        cs, ce = cross
+        owners = covering_shots(others, cs, S)
+        if S - cs <= search and not owners:
+            onset = cs
+            # Another sound that starts inside the given range may be the real first word.
+            later = starts_in(sounds, S, E)
+            if later:
+                ambiguous = (cs, ce, later[0])
+        else:
+            onset = S
+            why = (f"inside shot {owners[0]['id']}'s line" if owners
+                   else f"more than {cfg['search_sec']}s before; sustained note or previous line")
+            warn(w, "NO_ONSET_FOUND",
+                 f"the line begins inside sound that started at {sec(cs):.2f}s ({why}); cutting at {sec(S):.2f}s")
+    else:
+        nxt = starts_in(sounds, S, E)
+        if nxt:
+            onset = nxt[0]
+            if onset - S > search:
+                warn(w, "ONSET_FAR",
+                     f"first sound at {sec(onset):.2f}s is more than {cfg['search_sec']}s after the given start")
+        else:
+            onset = S
+            no_sound = True
+            warn(w, "NO_SOUND", f"no vocal sound found between {shot['start']}s and {shot['end']}s")
+
+    # 2. end of the line (first frame after it). Sound after end belongs to the line only if it is the same
+    #    sound crossing end, ends within search, and is not in another shot's range; otherwise cut at end.
+    if no_sound:
+        line_end = max(E, S)
+    else:
+        cross_end = next(((a, b) for a, b in sounds if a < E < b), None)
+        if cross_end:
+            ce = cross_end[1]
+            owners = covering_shots(others, E, ce)
+            if ce - E <= search and not owners:
+                line_end = ce
+            else:
+                line_end = E
+                why = (f"into shot {owners[0]['id']}'s line" if owners else f"more than {cfg['search_sec']}s")
+                warn(w, "LINE_END_IN_SOUND",
+                     f"sound continues past {sec(E):.2f}s (to {sec(ce):.2f}s, {why}); cutting at {sec(E):.2f}s")
+        else:
+            inside = [b for a, b in sounds if a < E and b > onset]
+            line_end = inside[-1] if inside else E
+        line_end = max(line_end, onset)
+
+    # 3. lead: open in silence before the onset (LEAD_MARGIN from the silence edge when there is room).
+    #    The silence before the onset is the time since the last sound before it ended (0 when the onset
+    #    is inside continuous sound). When there is not enough silence the requested lead is kept and the
+    #    sound in the lead region is muted. With no sound before the onset of a shot that has a line the
+    #    silence runs from the file start, which has no sound to keep a margin from. A NO_SOUND shot has no
+    #    line, so it keeps the margin (its window stays as it was before that rule).
+    prev_ends = [min(b, onset) for a, b in sounds if a < onset]
+    prev_sound_end = max(prev_ends, default=0)
+    available = onset - prev_sound_end
+    margin, lead_min = (cfg["margin"] if prev_ends or no_sound else 0), cfg["lead_min"]
+    if onset == 0:
+        lead = 0
+    elif lead_req <= available - margin:
+        lead = lead_req
+    elif available >= lead_min and lead_req >= lead_min:
+        lead = max(lead_min, min(lead_req, available - margin))
+    else:
+        lead = lead_req
+    clamped = lead > onset  # the window would open before the start of the file
+    window_start = max(0, onset - lead)
+    lead_n = onset - window_start
+    region_sound = has_sound(sounds, window_start, onset)
+
+    # 4. length: integer seconds, 4-15. The line itself must fit; the tail may be trimmed by TAIL_TRIM.
+    need = (line_end - window_start) + max(0, cfg["tail"] - cfg["trim"])
+    length = min(max(MIN_LEN, -(-need // rate)), MAX_LEN)
+    window_end = window_start + length * rate
+
+    # 5. audible part [keep_from, keep_to): the line plus pre_keep/tail margins, but the margins stop where
+    #    sound outside the line begins (the previous or next line, or the rest of a sound cut at start/end).
+    #    A NO_SOUND shot has no line: nothing is audible, also sound below the --noise threshold.
+    if no_sound:
+        keep_from = keep_to = window_start
+    else:
+        prev_outside_end = max((min(b, onset) for a, b in sounds if a < onset), default=window_start)
+        next_outside_start = min((max(a, line_end) for a, b in sounds if b > line_end), default=window_end)
+        keep_from = max(window_start, onset - cfg["pre_keep"], prev_outside_end)
+        keep_to = max(min(window_end, line_end + cfg["tail"], next_outside_start), keep_from)
+
+    # 6. warnings that describe the final window. A shot without sound has no line, so no lead or length
+    #    warning.
+    if not no_sound:
+        if not (LEAD_MIN <= lead_sec <= LEAD_MAX):
+            warn(w, "LEAD_OUT_OF_RANGE", f"requested lead {lead_sec:.2f}s is outside 0.5-1.0s")
+        if onset == 0:
+            warn(w, "NO_LEAD", "line starts at 0s; there is no audio before the first word")
+        if region_sound:
+            warn(w, "NO_LEAD_SILENCE",
+                 f"only {sec(available):.2f}s of silence before the word (need >= {LEAD_MIN}s); "
+                 f"kept lead {sec(lead_n):.2f}s and muted the sound in the lead region")
+        elif not clamped and lead_n < lead_req:
+            warn(w, "LEAD_SHORTENED",
+                 f"only {sec(available):.2f}s of silence before the word; lead set to {sec(lead_n):.2f}s")
+        if clamped and onset > 0:
+            warn(w, "LEAD_SHORT", f"only {sec(onset):.2f}s of audio before the word (file start)")
+    if ambiguous:
+        cs, ce, nx = ambiguous
+        # The advice is the later sound's start cut down to the microsecond: its first sample at or after
+        # is that sound's first sample (one sample is longer than 1 us), so it becomes the first sound.
+        advice = (nx * 1_000_000 // rate) / 1_000_000
+        warn(w, "ONSET_AMBIGUOUS",
+             f"the sound at {sec(S):.2f}s began at {sec(cs):.2f}s (before the given start) and ends at "
+             f"{sec(ce):.2f}s; another sound starts at {sec(nx):.6f}s inside the given range. Using "
+             f"{sec(cs):.2f}s, so the window opens at {sec(window_start):.2f}s. If {sec(cs):.2f}-{sec(ce):.2f}s "
+             f"is the previous line's last word, set start to {advice:.6f}s")
+    if not no_sound and line_end > window_end:
+        warn(w, "TOO_LONG", f"line needs {sec(line_end - window_start):.2f}s; window capped at {MAX_LEN}s and the "
+                            f"line is cut at {sec(window_end):.2f}s. Split this shot")
+    if window_end > total:
+        warn(w, "PAST_END",
+             f"window ends at {sec(window_end):.2f}s, past the stem end {sec(total):.2f}s; padded with silence")
+    frames = {"given_start": S, "given_end": E, "first_sound": onset, "line_end": line_end,
+              "window_start": window_start, "window_end": window_end, "keep_from": keep_from, "keep_to": keep_to}
+    return {
+        "id": shot["id"],
+        "given_start": round(shot["start"], 6),
+        "given_end": round(shot["end"], 6),
+        "first_sound": round(sec(onset), 6),
+        "line_end": round(sec(line_end), 6),
+        "window_start": round(sec(window_start), 6),
+        "window_end": round(sec(window_end), 6),
+        "length_s": int(length),
+        "lead_s": round(sec(lead_n), 6),
+        "lead_silent_in_source": not region_sound,
+        "keep_from": round(sec(keep_from), 6),
+        "keep_to": round(sec(keep_to), 6),
+        "samples": frames,
+        "warnings": w,
+        "_file_id": shot["file_id"],
+        "_line": None if no_sound else (onset, line_end),
+    }
+
+
+def muted_parts(r, line, sounds):
+    """The sound of another shot's line that is inside r's window and outside r's audible part."""
+    f = r["samples"]
+    ws, we, kf, kt = f["window_start"], f["window_end"], f["keep_from"], f["keep_to"]
+    a, b = max(line[0], ws), min(line[1], we)
+    gaps = [(a, min(b, kf)), (max(a, kt), b)] if kt > kf else [(a, b)]
+    parts = []
+    for x, y in gaps:
+        if y > x:
+            parts += clip_sounds(sounds, x, y)
+    return parts
+
+
+def check_overlaps(results, shots, sounds, rate):
+    """Warn per shot about every other shot whose line sound is muted in this window, or whose given range
+    shares a sample with this one (one warning per pair). The sound of the shared part is reported as
+    audible only where the audible parts of the shots really contain it."""
+    for i, r in enumerate(results):
+        mine = shots[i]
+        for j, other in enumerate(shots):
+            if i == j:
+                continue
+            line = results[j]["_line"]
+            parts = muted_parts(r, line, sounds) if line else []
+            lo, hi = max(mine["S"], other["S"]), min(mine["E"], other["E"])
+            if hi > lo:
+                shared = clip_sounds(sounds, lo, hi)
+                msg = f"given line overlaps shot {other['id']} ({other['start']}-{other['end']}s as given); "
+                if shared:
+                    here = intersect_parts(shared, r["samples"]["keep_from"], r["samples"]["keep_to"])
+                    there = intersect_parts(shared, results[j]["samples"]["keep_from"], results[j]["samples"]["keep_to"])
+                    msg += (f"sound in the shared part {span(lo, hi, rate)}: audible here: {fmt_parts(here, rate)}; "
+                            f"audible in shot {other['id']}: {fmt_parts(there, rate)}")
+                else:
+                    msg += f"no sound in the shared part {span(lo, hi, rate)}"
+                if parts:
+                    msg += f"; shot {other['id']}'s sound at {fmt_parts(parts, rate)} is muted here"
+                warn(r["warnings"], "OVERLAP_LINES", msg)
+            elif parts:
+                warn(r["warnings"], "OTHER_LINE_IN_WINDOW",
+                     f"shot {other['id']}'s line has sound at {fmt_parts(parts, rate)} inside this window; "
+                     f"it is muted here")
+
+
+def path_key(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def same_file(a, b):
+    """True if a and b are the same file: same resolved name, or (both existing) the same file identity,
+    which also catches hard links."""
+    if path_key(a) == path_key(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # cannot stat one of them; normally the output does not exist yet
+        return False
+
+
+def check_output_paths(opts, shots):
+    """Refuse a run in which an output file would overwrite an input file (vocal, mix or shots JSON) or
+    another output file."""
+    inputs = [opts.vocal, opts.shots] + ([opts.mix] if opts.mix else [])
+    outputs = [os.path.join(opts.out, "windows.json")]
+    for s in shots:
+        outputs.append(os.path.join(opts.out, f"{s['file_id']}_vocal.wav"))
+        if opts.mix:
+            outputs.append(os.path.join(opts.out, f"{s['file_id']}_mix.wav"))
+    for i, out in enumerate(outputs):
+        for inp in inputs:
+            if same_file(out, inp):
+                raise InputError(f"output {out} would overwrite input {inp}; choose another --out")
+        for other in outputs[i + 1:]:
+            if same_file(out, other):
+                raise InputError(f"outputs {out} and {other} are the same file; choose another --out")
+
+
+def _render_pcm(pcm, channels, total, start, n, keep, fade):
+    """Build the PCM for frames start..start+n (frames past total are 0). With keep=(kf, kt),
+    frames outside [kf, kt) are 0, and a linear fade of f frames lies inside it at each edge that is not a
+    window edge: frame kf+k gets (k+1)/(f+1), so f=0 is an instant mute."""
+    out = array.array("h", bytes(2 * n * channels))
+    lo, hi = (start, start + n) if keep is None else keep
+    lo, hi = max(lo, start), min(hi, start + n, total)
+    if hi > lo:
+        out[(lo - start) * channels:(hi - start) * channels] = pcm[lo * channels:hi * channels]
+    if keep is not None and hi > lo:
+        kf, kt = keep
+        f = min(fade, (kt - kf) // 2)
+        edges = ([(kf, 1)] if kf > start else []) + ([(kt - 1, -1)] if kt < start + n else [])
+        for edge, step in edges:
+            for k in range(f):
+                frame = edge + step * k
+                if lo <= frame < hi:
+                    g = (k + 1) / (f + 1)
+                    base = (frame - start) * channels
+                    for c in range(base, base + channels):
+                        out[c] = int(round(out[c] * g))
+    return out
+
+
+def _has_rendered_line(pcm, channels, total, frames, fade, threshold):
+    start, end = frames["window_start"], frames["window_end"]
+    lo = max(frames["first_sound"], start)
+    hi = min(frames["line_end"], end, total)
+    if hi <= lo:
+        return False
+    keep = (frames["keep_from"], frames["keep_to"])
+    rendered = _render_pcm(pcm, channels, total, start, end - start, keep, fade)
+    source = memoryview(pcm)[lo * channels:hi * channels]
+    output = memoryview(rendered)[(lo - start) * channels:(hi - start) * channels]
+    # Short silences can join a line, so a surviving sample must also qualify in the source.
+    return any(sample != 0 and abs(raw) >= threshold for raw, sample in zip(source, output))
+
+
+def render(dst, pcm, channels, rate, total, start, n, keep=None, fade=0):
+    """Write the window as a 16-bit WAV."""
+    out = _render_pcm(pcm, channels, total, start, n, keep, fade)
+    if sys.byteorder == "big":
+        out.byteswap()
+    with wave.open(dst, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(rate)
+        wf.writeframes(out.tobytes())
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Cut per-shot vocal windows for lip-sync models (Seedance, Kling, ...).")
+    p.add_argument("--vocal", required=True, help="vocal stem audio file")
+    p.add_argument("--shots", required=True, help="shots JSON: [{id, start, end, lead?}]")
+    p.add_argument("--out", help="output folder (required unless --dry-run)")
+    p.add_argument("--mix", help="optional full mix; same window, not muted")
+    p.add_argument("--lead", type=float, default=0.7, help="seconds before first word (0.5-1.0, default 0.7)")
+    p.add_argument("--noise", type=float, default=-35.0, help="silence threshold dB (default -35)")
+    p.add_argument("--min-silence", type=float, default=0.2, help="min silence length s (default 0.2)")
+    p.add_argument("--search", type=float, default=1.0,
+                   help="max s a line boundary may move to the edge of the sound crossing it (default 1.0)")
+    p.add_argument("--tail", type=float, default=0.1,
+                   help="kept after line end s, stops where other sound begins (default 0.1)")
+    p.add_argument("--pre-keep", type=float, default=0.05,
+                   help="kept before first sound s, stops where other sound ends (default 0.05)")
+    p.add_argument("--fade", type=float, default=0.02,
+                   help="mute fade s, inside the kept part (default 0.02; 0 = instant mute)")
+    p.add_argument("--dry-run", action="store_true", help="compute and print JSON only; write no files")
+    opts = p.parse_args(argv)
+
+    try:
+        if not opts.dry_run and not opts.out:
+            raise InputError("--out is required unless --dry-run")
+        for name in ("lead", "noise", "min_silence", "search", "tail", "pre_keep", "fade"):
+            if not math.isfinite(getattr(opts, name)):
+                raise InputError(f"--{name.replace('_', '-')} must be a finite number")
+        for name in ("lead", "search", "tail", "pre_keep", "fade"):
+            if getattr(opts, name) < 0:
+                raise InputError(f"--{name.replace('_', '-')} must be >= 0")
+        if opts.min_silence <= 0:
+            raise InputError("--min-silence must be > 0")
+        for f in [opts.vocal] + ([opts.mix] if opts.mix else []):
+            if not os.path.isfile(f):
+                raise InputError(f"file not found: {f}")
+        ffmpeg, ffprobe = find_tool("ffmpeg"), find_tool("ffprobe")
+        shots = load_shots(opts.shots)
+        if opts.out:  # also in a dry-run: the same arguments must not pass a dry-run and fail the real run
+            check_output_paths(opts, shots)
+        try:  # an audio file ffmpeg or ffprobe cannot read is an input error
+            rate, channels = probe_format(ffprobe, opts.vocal)
+            pcm, vocal_errs = decode(ffmpeg, opts.vocal, rate, channels)
+            decode_warnings = [x for x in [decode_warning("vocal", opts.vocal, vocal_errs)] if x]
+            if opts.mix:
+                mix_rate, mix_channels = probe_format(ffprobe, opts.mix)
+                mix_pcm, mix_errs = decode(ffmpeg, opts.mix, mix_rate, mix_channels)
+                decode_warnings += [x for x in [decode_warning("mix", opts.mix, mix_errs)] if x]
+        except (RuntimeError, OSError) as exc:
+            raise InputError(f"cannot read the audio: {exc}")
+        total = len(pcm) // channels
+        sounds = find_sounds(pcm, channels, rate, opts.noise, opts.min_silence)
+        cfg = {"lead_sec": opts.lead, "lead": n_samples(opts.lead, rate), "search_sec": opts.search,
+               "search": max_samples(opts.search, rate), "tail": n_samples(opts.tail, rate),
+               "pre_keep": n_samples(opts.pre_keep, rate), "margin": n_samples(LEAD_MARGIN, rate),
+               "lead_min": n_samples(LEAD_MIN, rate), "trim": n_samples(TAIL_TRIM, rate)}
+        for s in shots:
+            s["S"], s["E"] = at_sample(s["start"], rate), at_sample(s["end"], rate)
+            s["lead_n"] = n_samples(s["lead"], rate) if s["lead"] is not None else None
+        results = []
+        source = memoryview(pcm)
+        retained_threshold = max(1, _noise_threshold(opts.noise))
+        fade = n_samples(opts.fade, rate)
+        for i, s in enumerate(shots):
+            result = plan_shot(s, sounds, total, rate, cfg, shots[:i] + shots[i + 1:])
+            if result["_line"] is not None:
+                onset, line_end = result["_line"]
+                frames = result["samples"]
+                if not _has_rendered_line(pcm, channels, total, frames, fade, retained_threshold):
+                    if not _loud(source[onset * channels:line_end * channels], retained_threshold):
+                        advice = ("The line has no nonzero samples at or above the noise threshold. "
+                                  "Check the shot times, --noise and --min-silence")
+                    elif line_end > frames["window_end"] and _loud(
+                            source[frames["window_end"] * channels:line_end * channels], retained_threshold):
+                        advice = f"The window is capped at {MAX_LEN}s. Reduce the lead or split the shot"
+                    else:
+                        advice = "The fade rounds the remaining line sound to zero. Reduce --fade"
+                    lead = s["lead"] if s["lead"] is not None else cfg["lead_sec"]
+                    raise InputError(f"shot {s['id']}: requested lead {lead}s, first sound {onset / rate:.6f}s; "
+                                     f"window {frames['window_start'] / rate:.6f}-{frames['window_end'] / rate:.6f}s "
+                                     f"contains no line sound. {advice}")
+            results.append(result)
+        check_overlaps(results, shots, sounds, rate)
+    except InputError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    if not opts.dry_run:
+        try:
+            os.makedirs(opts.out, exist_ok=True)
+            for r in results:
+                f = r["samples"]
+                vfile = os.path.join(opts.out, f"{r['_file_id']}_vocal.wav")
+                render(vfile, pcm, channels, rate, total, f["window_start"], r["length_s"] * rate,
+                       keep=(f["keep_from"], f["keep_to"]), fade=fade)
+                r["vocal_file"] = vfile
+                if opts.mix:
+                    mfile = os.path.join(opts.out, f"{r['_file_id']}_mix.wav")
+                    mix_start = -(-f["window_start"] * mix_rate // rate)  # first mix sample at or after
+                    render(mfile, mix_pcm, mix_channels, mix_rate, len(mix_pcm) // mix_channels, mix_start,
+                           r["length_s"] * mix_rate)
+                    r["mix_file"] = mfile
+        except (OSError, wave.Error) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+    for r in results:
+        for key in ("_file_id", "_line"):
+            r.pop(key, None)
+
+    report = {
+        "vocal": os.path.abspath(opts.vocal),
+        "mix": os.path.abspath(opts.mix) if opts.mix else None,
+        "sample_rate": rate,
+        "channels": channels,
+        "duration_s": round(total / rate, 6),
+        "settings": {"lead": opts.lead, "noise_db": opts.noise, "min_silence": opts.min_silence,
+                     "search": opts.search, "tail": opts.tail, "pre_keep": opts.pre_keep,
+                     "fade": opts.fade, "dry_run": opts.dry_run},
+        "shots": results,
+        "warning_count": len(decode_warnings) + sum(len(r["warnings"]) for r in results),
+    }
+    if decode_warnings:  # file-level warnings; the key is absent when there are none
+        report["warnings"] = decode_warnings
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+    if opts.dry_run:
+        print(text)
+    else:
+        try:
+            with open(os.path.join(opts.out, "windows.json"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(text + "\n")
+        except OSError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(f"wrote {len(results)} shot(s), {report['warning_count']} warning(s) -> {opts.out}")
+    for wn in decode_warnings:
+        print(f"WARN - {wn['code']}: {wn['message']}", file=sys.stderr)
+    for r in results:
+        for wn in r["warnings"]:
+            print(f"WARN {r['id']} {wn['code']}: {wn['message']}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
