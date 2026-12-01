@@ -66,9 +66,9 @@ def write_shots_path(tmp, name, shots):
 
 
 def run_tool(args):
-    proc = subprocess.run([sys.executable, "-I", "-B", TOOL] + args,
+    proc = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", TOOL] + args,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+    return proc.returncode, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8")
 
 
 def read_wav(path):
@@ -107,7 +107,7 @@ def cut(tmp, name, audio, shots, extra=()):
     rep = json.load(open(os.path.join(out, "windows.json"), encoding="utf-8"))
     pcm = {}
     for s in rep["shots"]:
-        data, sr = read_wav(s["vocal_file"])
+        data, sr = read_wav(os.path.join(out, s["vocal_file"]))
         pcm[s["id"]] = (data, sr, s["window_start"])
     return rc, rep, err, pcm
 
@@ -188,14 +188,14 @@ def main():
         check("basic length 4", s["length_s"] == 4, s["length_s"])
         check("basic no warnings", s["warnings"] == [], s["warnings"])
         check("basic lead silent", s["lead_silent_in_source"] is True)
-        data, sr = read_wav(s["vocal_file"])
+        data, sr = read_wav(os.path.join(out1, s["vocal_file"]))
         check("basic vocal wav exactly 4s", len(data) == 4 * sr, len(data))
         ws = s["window_start"]
         check("basic lead region silent", peak(data, sr, 0, 3.0 - ws - 0.06) == 0)
         check("basic line audible", peak(data, sr, 3.1 - ws, 5.9 - ws) > 10000)
         check("basic next line muted", peak(data, sr, 6.25 - ws + 0.005, 4.0) == 0,
               peak(data, sr, 6.25 - ws + 0.005, 4.0))
-        mdata, msr = read_wav(s["mix_file"])
+        mdata, msr = read_wav(os.path.join(out1, s["mix_file"]))
         check("basic mix wav 4s", len(mdata) == 4 * msr, len(mdata))
         check("basic mix not muted", peak(mdata, msr, 3.5, 3.9) > 10000)
 
@@ -228,7 +228,7 @@ def main():
         check("nogap NO_LEAD_SILENCE", "NO_LEAD_SILENCE" in codes(s), s["warnings"])
         check("nogap lead kept 0.7", abs(s["lead_s"] - 0.7) < 0.005, s["lead_s"])
         check("nogap lead not silent in source", s["lead_silent_in_source"] is False)
-        data, sr = read_wav(s["vocal_file"])
+        data, sr = read_wav(os.path.join(out4, s["vocal_file"]))
         check("nogap previous line muted", peak(data, sr, 0, s["first_sound"] - s["window_start"] - 0.08) == 0)
         check("nogap warning on stderr", "NO_LEAD_SILENCE" in err)
 
@@ -618,12 +618,13 @@ def main():
         write_pcm(r44, v44, 44100)
         write_pcm(r48, v48, 48000)
         for tag, mixpath, mrate, vals in (("same rate", r44, 44100, v44), ("other rate", r48, 48000, v48)):
-            rc, rep, err, pcm = cut(tmp, "o38" + tag[0], r44, [{"id": "R", "start": 5.005, "end": 8.0}], ["--mix", mixpath])
+            name = "o38" + tag[0]
+            rc, rep, err, pcm = cut(tmp, name, r44, [{"id": "R", "start": 5.005, "end": 8.0}], ["--mix", mixpath])
             s = by_id(rep)["R"] if rep else {}
             # start 5.005 s is vocal sample 220721 (first at or after); minus the 0.7 s lead (30870 samples)
             check(f"ramp ({tag}) window_start sample 189851", rep and to_index(s["window_start"], 44100) == 189851, s)
             if rep:
-                mdata, msr = read_wav(s["mix_file"])
+                mdata, msr = read_wav(os.path.join(tmp, name, s["mix_file"]))
                 first = -(-189851 * mrate // 44100)  # first mix sample at or after vocal sample 189851
                 check(f"mix ({tag}) starts at the first sample not before the window start",
                       msr == mrate and len(mdata) == 4 * mrate and list(mdata[:2]) == vals[first:first + 2],
@@ -651,7 +652,7 @@ def main():
                                 ["--mix", a40])
         s = by_id(rep)["A"] if rep else {}
         if rep:
-            mdata, _ = read_wav(s["mix_file"])
+            mdata, _ = read_wav(os.path.join(tmp, "o40", s["mix_file"]))
             vdata = pcm["A"][0]
             n40 = len(vdata)
             muted_here = any(vdata[i] == 0 and mdata[i] != 0 for i in range(n40 - 6, n40))
