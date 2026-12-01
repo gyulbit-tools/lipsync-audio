@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+
+# Work files: vocal stems, mixes, shot lists and cut windows made while running the tool
+*.wav
+*.mp3
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.opus
+*.json
+/out/
+
+# OS and editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
