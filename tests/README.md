@@ -10,9 +10,10 @@ From the repository root:
 
 ```powershell
 py -3 -I -B -X utf8 tests\run_tests.py
+if ($LASTEXITCODE -eq 0) { py -3 -I -B -X utf8 tests\test_repairs.py }
 ```
 
-`ffmpeg` and `ffprobe` must be on PATH. Some checks encode test files with the `libmp3lame`, `aac` and `mpeg4` encoders, so use a build that includes them (most full builds do). Each check prints `PASS <name>` or `FAIL <name> <detail>`. The last line is `RESULT pass=N fail=M`; the exit code is 0 when `M` is 0 and 1 otherwise. Temporary files go to a `lipsync_audio_test_*` folder in the system temp folder and are removed at the end (the last check, `temp removed`, confirms it).
+After the first suite succeeds, the command also runs `test_repairs.py`; its `OK` output reports any skipped tests. `ffmpeg` and `ffprobe` must be on PATH. Some checks encode test files with the `libmp3lame`, `aac` and `mpeg4` encoders, so use a build that includes them (most full builds do). Each check prints `PASS <name>` or `FAIL <name> <detail>`. The last line is `RESULT pass=N fail=M`; the exit code is 0 when `M` is 0 and 1 otherwise. Temporary files go to a `lipsync_audio_test_*` folder in the system temp folder and are removed at the end (the last check, `temp removed`, confirms it).
 
 To test another copy of the tool, give the folder that holds its `lipsync_audio.py`:
 
