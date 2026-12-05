@@ -23,6 +23,7 @@ Standard library + ffmpeg/ffprobe on PATH only.
 """
 import argparse
 import array
+from contextlib import contextmanager
 import json
 import math
 import os
@@ -648,11 +649,36 @@ def _has_rendered_line(pcm, rendered, channels, total, frames, threshold):
     return any(sample != 0 and abs(raw) >= threshold for raw, sample in zip(source, output))
 
 
-def render(dst, pcm, channels, rate, total, start, n, keep=None, fade=0):
+@contextmanager
+def open_output(path, mode, created, **kwargs):
+    """Create a new output and remember its identity before writing any bytes."""
+    with open(path, mode, **kwargs) as file:
+        if created is not None:
+            created.append((path, os.fstat(file.fileno())))
+        yield file
+
+
+def rollback_outputs(created):
+    """Remove only outputs still identifiable as files created by this run."""
+    for path, identity in reversed(created):
+        try:
+            current = os.lstat(path)
+            if (not identity.st_ino or not stat.S_ISREG(current.st_mode)
+                    or current.st_nlink != 1 or not os.path.samestat(identity, current)):
+                print(f"WARN: did not remove changed or unverified output: {path}", file=sys.stderr)
+                continue
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            print(f"WARN: could not remove incomplete output {path}: {exc}", file=sys.stderr)
+
+
+def render(dst, pcm, channels, rate, total, start, n, keep=None, fade=0, *, created=None):
     """Write the window as a 16-bit WAV."""
     out = _render_pcm(pcm, channels, total, start, n, keep, fade)
     # Exclusive creation protects a file that appears after the output checks.
-    with open(dst, "xb") as file, wave.open(file, "wb") as wf:
+    with open_output(dst, "xb", created) as file, wave.open(file, "wb") as wf:
         wf.setnchannels(channels)
         wf.setsampwidth(2)
         wf.setframerate(rate)
@@ -769,6 +795,7 @@ def main(argv=None):
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    created = []
     if not opts.dry_run:
         try:
             os.makedirs(opts.out, exist_ok=True)
@@ -776,16 +803,17 @@ def main(argv=None):
                 f = r["samples"]
                 vfile = f"{r['_file_id']}_vocal.wav"
                 render(os.path.join(opts.out, vfile), pcm, channels, rate, total, f["window_start"], r["length_s"] * rate,
-                       keep=(f["keep_from"], f["keep_to"]), fade=fade)
+                       keep=(f["keep_from"], f["keep_to"]), fade=fade, created=created)
                 r["vocal_file"] = vfile
                 if opts.mix:
                     mfile = f"{r['_file_id']}_mix.wav"
                     mix_start = -(-f["window_start"] * mix_rate // rate)  # first mix sample at or after
                     render(os.path.join(opts.out, mfile), mix_pcm, mix_channels, mix_rate, len(mix_pcm) // mix_channels, mix_start,
-                           r["length_s"] * mix_rate)
+                           r["length_s"] * mix_rate, created=created)
                     r["mix_file"] = mfile
         except (OSError, wave.Error) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
+            rollback_outputs(created)
             return 1
     for r in results:
         for key in ("_file_id", "_line"):
@@ -810,10 +838,12 @@ def main(argv=None):
         print(text)
     else:
         try:
-            with open(os.path.join(opts.out, "windows.json"), "x", encoding="utf-8", newline="\n") as f:
+            with open_output(os.path.join(opts.out, "windows.json"), "x", created,
+                             encoding="utf-8", newline="\n") as f:
                 f.write(text + "\n")
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
+            rollback_outputs(created)
             return 1
         print(f"wrote {len(results)} shot(s), {report['warning_count']} warning(s) -> {opts.out}")
     for wn in file_warnings:

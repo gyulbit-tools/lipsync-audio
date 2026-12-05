@@ -63,7 +63,7 @@ Both preview and render check the planned WAV and `windows.json` paths when you 
 Exit codes:
 - 0: success, also with warnings.
 - 2: input error. A time that is not a number or cannot become a finite float (JSON `true`, `false` and quoted strings are refused too); a negative `lead`; a shot with a detected line but no qualifying line sample that remains nonzero in the final vocal window (capped at 15 s, checked before any files are written and in a dry-run); duplicate JSON object keys; shot ids that collide after file-name conversion (ignoring case); an existing entry at a planned output path (including symbolic links and hard links); an output path that is the same as an input or another output path; a `start` after the end of the decoded audio; an audio file that ffmpeg or ffprobe cannot read or that makes it exit non-zero (`--mix` too, also in a dry-run). When ffmpeg exits 0 but prints decoding error lines, the run goes on with a `DECODE_ERRORS` warning (see "Warning codes").
-- 1: an output file could not be written. If another process creates a planned file after the check, that file is preserved and the run stops with code 1. Files already written by this run can remain.
+- 1: an output file could not be written. If another process creates a planned file after the check, that file is preserved and the run stops with code 1. The tool attempts to remove only files created by the failed run, including incomplete files. It warns and leaves a file in place if it cannot safely remove it.
 
 ## Input example (shots.json)
 
@@ -188,7 +188,7 @@ Vocals with more than two channels and every mix produce a file-level `CHANNEL_L
 - Input is decoded to 16-bit for analysis and cutting. Output wav is pcm_s16le at the sample rate and channel count of the source's first track (24-bit and float input also come out as 16-bit).
 - The whole input is kept in memory. For a 5-minute 48 kHz stereo vocal, peak process memory was about 144 MiB, and about 199 MiB with a `--mix` of the same length (measured 2026-11-19).
 - Inputs in scope are vocal stems exported from a DAW or a music generator and a hand-written shots JSON with ordinary numbers. Out of scope: JSON numbers with 16 or more significant digits (float conversion can move a boundary one sample either way or collapse a range).
-- Shot IDs with unpaired surrogates such as `\ud800` are outside the supported input scope. A dry run can exit 1 or exit 0 with invalid UTF-8. Rendering can fail after leaving WAV files and an empty `windows.json`. Running the same command again with those outputs in place exits 2 at the output collision check.
+- Shot IDs with unpaired surrogates such as `\ud800` are outside the supported input scope. A dry run can exit 1 or exit 0 with invalid UTF-8. If the report cannot be encoded as UTF-8 during rendering, the tool exits 1 and attempts to clean up the outputs from that run.
 - The tool expects mono or conventional stereo vocal stems. FFmpeg can drop audio during decoding with uncommon two-channel layouts such as `FC+LFE`, and this can happen without a warning. Export these vocals as conventional stereo before cutting.
 - Keep input links pointed at the same files throughout a run. If a target changes, probing, decoding and the report can refer to different takes.
 - On Windows, a PATH directory containing a semicolon can be missed even when quoted. Only `ffmpeg.exe` and `ffprobe.exe` are selected; batch wrappers are not supported.

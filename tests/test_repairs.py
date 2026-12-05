@@ -501,7 +501,75 @@ class RepairTests(unittest.TestCase):
                          mock.patch('sys.stderr'):
                         self.assertEqual(tool.main(args), 1)
                     self.assertEqual(late.read_bytes(), b'other process')
-                    self.assertEqual((out / 'windows.json').exists(), name == 'windows.json')
+                    self.assertEqual(list(out.iterdir()), [late])
+
+    def test_write_failure_rolls_back_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = self._output_args(tmp)
+            for step in ('mix', 'report'):
+                with self.subTest(step=step):
+                    out = Path(tmp, step)
+                    out.mkdir()
+                    keep = out / 'notes.txt'
+                    keep.write_bytes(b'keep me')
+                    args = base + ['--out', str(out), '--mix', base[1]]
+                    error = OSError(errno.ENOSPC, 'simulated full disk')
+                    stderr = io.StringIO()
+
+                    @contextlib.contextmanager
+                    def fail_after_open(path, mode, created, **kwargs):
+                        with original(path, mode, created, **kwargs) as file:
+                            fail_path = 'A_mix.wav' if step == 'mix' else 'windows.json'
+                            if Path(path).name == fail_path:
+                                file.write(b'partial' if 'b' in mode else 'partial')
+                                raise error
+                            yield file
+
+                    original = tool.open_output
+                    with mock.patch.object(tool, 'open_output', fail_after_open), contextlib.redirect_stderr(stderr):
+                        self.assertEqual(tool.main(args), 1)
+                    self.assertIn('simulated full disk', stderr.getvalue())
+                    self.assertEqual(list(out.iterdir()), [keep])
+                    self.assertEqual(keep.read_bytes(), b'keep me')
+                    retry = self._cut(args)
+                    self.assertEqual(retry.returncode, 0, retry.stderr)
+                    self.assertTrue((out / 'windows.json').is_file())
+
+    def test_rollback_cleanup_failure_warns_and_continues(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            created = []
+            paths = [Path(tmp, name) for name in ('first', 'second')]
+            for path in paths:
+                with tool.open_output(path, 'xb', created) as file:
+                    file.write(b'partial')
+            unlink = os.unlink
+
+            def deny_one(path):
+                if path == paths[1]:
+                    raise PermissionError('simulated file in use')
+                return unlink(path)
+
+            stderr = io.StringIO()
+            with mock.patch.object(tool.os, 'unlink', side_effect=deny_one), contextlib.redirect_stderr(stderr):
+                tool.rollback_outputs(created)
+            self.assertFalse(paths[0].exists())
+            self.assertEqual(paths[1].read_bytes(), b'partial')
+            self.assertIn('could not remove incomplete output', stderr.getvalue())
+
+    def test_rollback_preserves_a_replacement_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'output.wav')
+            replacement = Path(tmp, 'replacement.wav')
+            created = []
+            with tool.open_output(path, 'xb', created) as file:
+                file.write(b'original output')
+            replacement.write_bytes(b'other job')
+            os.replace(replacement, path)
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                tool.rollback_outputs(created)
+            self.assertEqual(path.read_bytes(), b'other job')
+            self.assertIn('did not remove changed or unverified output', stderr.getvalue())
 
     def test_stale_vocal_warning_preserves_files(self):
         with tempfile.TemporaryDirectory() as tmp:
