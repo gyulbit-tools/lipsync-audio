@@ -23,16 +23,19 @@ Standard library + ffmpeg/ffprobe on PATH only.
 """
 import argparse
 import array
-from contextlib import contextmanager
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import wave
+from collections import deque
+from contextlib import ExitStack, contextmanager, nullcontext
 from fractions import Fraction
 
 MIN_LEN = 4
@@ -48,6 +51,24 @@ FULL_SCALE = 32767
 BLOCK = 4096        # frames per block in the sound scan
 # The first audio track only; probe_format reads the same track.
 AUDIO_MAP = ["-map", "0:a:0"]
+
+if os.name == "nt":
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                      wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    _kernel32.CreateFileW.restype = wintypes.HANDLE
+    _kernel32.SetFileInformationByHandle.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD)
+    _kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+    _kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _INVALID_HANDLE = ctypes.c_void_p(-1).value
+    _GENERIC_WRITE, _DELETE = 0x40000000, 0x00010000
+    _FILE_SHARE_READ, _FILE_SHARE_WRITE = 0x1, 0x2
+    _CREATE_NEW, _FILE_ATTRIBUTE_NORMAL, _FILE_DISPOSITION_INFO = 1, 0x80, 4
 
 
 class InputError(Exception):
@@ -649,40 +670,272 @@ def _has_rendered_line(pcm, rendered, channels, total, frames, threshold):
     return any(sample != 0 and abs(raw) >= threshold for raw, sample in zip(source, output))
 
 
+def _stderr(text):
+    """Print a diagnostic. A failing stderr must not stop cleanup or change the exit code."""
+    try:
+        print(text, file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
+def _create_new(path, mode, entry, **kwargs):
+    """Create a new file exclusively (mode "x" or "xb") and store the open file in entry[1].
+
+    If the file exists but its open file does not reach entry, remove it, or name it on stderr.
+    """
+    if os.name != "nt":
+        try:
+            entry[1] = open(path, mode, **kwargs)
+        except FileExistsError:
+            raise
+        except BaseException:
+            # open() can fail or be interrupted after it created the file. With no descriptor to check, an
+            # unlink here could remove a file that another process put at the path.
+            if os.path.lexists(path):
+                _stderr(f"WARN: did not remove unverified output: {path}")
+            raise
+        return
+    path = os.fspath(path)
+    if "\0" in path:
+        raise ValueError("embedded null character in path")
+    # Without FILE_SHARE_DELETE, no other program can delete, rename or replace the file while it is open.
+    handle = _kernel32.CreateFileW(path, _GENERIC_WRITE | _DELETE, _FILE_SHARE_READ | _FILE_SHARE_WRITE, None,
+                                   _CREATE_NEW, _FILE_ATTRIBUTE_NORMAL, None)
+    if handle == _INVALID_HANDLE:
+        code = ctypes.get_last_error()
+        raise OSError(None, ctypes.FormatError(code), path, code)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_NOINHERIT)
+    except BaseException:
+        try:
+            _delete_on_close(handle)
+        except OSError:
+            _stderr(f"WARN: did not remove unverified output: {path}")
+        _kernel32.CloseHandle(handle)
+        raise
+    # The file object never closes fd (closefd=False). Only this code closes fd, in close_outputs,
+    # rollback_outputs or below, so fd and its handle stay this output's until then: another open in this
+    # process cannot reuse their numbers while they are used here.
+    try:
+        entry[2] = fd
+        entry[1] = open(fd, mode.replace("x", "w"), closefd=False, **kwargs)
+    except BaseException:
+        entry[2] = None
+        try:
+            _delete_on_close(handle)
+        except OSError:
+            _stderr(f"WARN: did not remove unverified output: {path}")
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _delete_on_close(handle):
+    flag = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFO.DeleteFile
+    if not _kernel32.SetFileInformationByHandle(handle, _FILE_DISPOSITION_INFO, ctypes.byref(flag), 1):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
 @contextmanager
+def _defer_output_signals():
+    """Defer Python signal handlers during output ownership changes and rollback."""
+    if threading.current_thread() is not threading.main_thread():
+        yield nullcontext
+        return
+
+    previous = {}
+    pending = deque()
+    interruptible = False
+
+    def handle_signal(signum, frame):
+        nonlocal interruptible
+        if not interruptible:
+            pending.append((signum, frame))
+            return
+        # A handler that aborts a write must leave rollback protected.
+        interruptible = False
+        previous[signum](signum, frame)
+        interruptible = True
+
+    @contextmanager
+    def allow_interrupts():
+        nonlocal interruptible
+        try:
+            while True:
+                interruptible = True
+                if not pending:
+                    break
+                interruptible = False
+                signum, frame = pending.popleft()
+                previous[signum](signum, frame)
+            yield
+        finally:
+            interruptible = False
+
+    def restore(signum, handler):
+        if signal.getsignal(signum) is handle_signal:
+            signal.signal(signum, handler)
+
+    def deliver_after_restore(preserve_exception=False):
+        first_error = None
+        while pending:
+            signum, frame = pending.popleft()
+            try:
+                previous[signum](signum, frame)
+            except BaseException as exc:
+                # Run the remaining handlers, then propagate the first error if no error is already escaping.
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None and not preserve_exception:
+            raise first_error
+
+    try:
+        with ExitStack() as handlers:
+            for signum in range(1, signal.NSIG):
+                try:
+                    handler = signal.getsignal(signum)
+                    if callable(handler):
+                        previous[signum] = handler
+                        # Arm restoration before installation, which can be interrupted after changing the handler.
+                        handlers.callback(restore, signum, handler)
+                        signal.signal(signum, handle_signal)
+                except (AttributeError, OSError, RuntimeError, ValueError):
+                    continue
+            yield allow_interrupts
+    except BaseException:
+        deliver_after_restore(preserve_exception=True)
+        raise
+    else:
+        deliver_after_restore()
+
+
 def open_output(path, mode, created, **kwargs):
-    """Create a new output and remember its identity before writing any bytes."""
-    with open(path, mode, **kwargs) as file:
-        if created is not None:
-            created.append((path, os.fstat(file.fileno())))
-        yield file
+    """Create a new output and keep it open in created until close_outputs or rollback_outputs.
+
+    The open file pins the identity of the output: its file ID cannot be reused while it is open.
+    Each entry is [path, open file or None, descriptor this code closes or None]. On Windows that
+    descriptor is the output's own, kept from creation; on POSIX close_outputs adds a duplicate.
+    """
+    entry = [path, None, None]
+    created.append(entry)  # before the file exists, so a failure here leaves no file behind
+    _create_new(path, mode, entry, **kwargs)
+    return entry[1]
+
+
+def close_outputs(created):
+    """Close the outputs of a complete run.
+
+    Until all file objects are closed, a kept descriptor lets rollback_outputs identify every output
+    if a close fails. Deferred Python signal handlers run after the descriptors are closed, with the outputs committed.
+    """
+    for entry in created:
+        if entry[2] is None:
+            entry[2] = os.dup(entry[1].fileno())
+        entry[1].close()
+    kept = [entry[2] for entry in created]
+    created.clear()  # every output is complete and closed; later failures do not remove them
+    _close_descriptors(kept)
+
+
+def _close_descriptors(fds):
+    """Close and remove every descriptor in fds; an interrupt partway still closes the rest, then propagates.
+
+    Each one leaves the list before it is closed, so none is closed twice: its number may already
+    belong to another open file.
+    """
+    try:
+        while fds:
+            fd = fds.pop()
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    finally:
+        if fds:
+            _close_descriptors(fds)
+
+
+def _remove(path, fd):
+    if os.name == "nt":
+        _delete_on_close(msvcrt.get_osfhandle(fd))
+    else:
+        # Another process can still replace the path between the check in _remove_created and this unlink.
+        os.unlink(path)
+
+
+def _remove_created(path, fd):
+    """Remove one output of this run, open as fd; return False when the path no longer names only that file."""
+    identity = os.fstat(fd)
+    try:
+        current = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    if (not identity.st_ino or not stat.S_ISREG(current.st_mode)
+            or current.st_nlink != 1 or not os.path.samestat(identity, current)):
+        return False
+    _remove(path, fd)
+    return True
 
 
 def rollback_outputs(created):
-    """Remove only outputs still identifiable as files created by this run."""
-    for path, identity in reversed(created):
+    """Remove the outputs of a failed run, newest first; leave and name any file that cannot be verified."""
+    while created:
+        path, file, kept = created.pop()
+        if file is None:
+            continue  # creation failed; _create_new removed or named any file it made
         try:
-            current = os.lstat(path)
-            if (not identity.st_ino or not stat.S_ISREG(current.st_mode)
-                    or current.st_nlink != 1 or not os.path.samestat(identity, current)):
-                print(f"WARN: did not remove changed or unverified output: {path}", file=sys.stderr)
-                continue
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            print(f"WARN: could not remove incomplete output {path}: {exc}", file=sys.stderr)
+            if not _remove_created(path, file.fileno() if kept is None else kept):
+                _stderr(f"WARN: did not remove changed or unverified output: {path}")
+        except (OSError, ValueError) as exc:
+            _stderr(f"WARN: could not remove incomplete output {path}: {exc}")
+        finally:
+            # On Windows the removal completes when the last handle closes.
+            try:
+                file.close()
+            except (OSError, ValueError):
+                pass  # unwritten buffer data of a removed file
+            if kept is not None:
+                try:
+                    os.close(kept)
+                except OSError:
+                    pass
 
 
-def render(dst, pcm, channels, rate, total, start, n, keep=None, fade=0, *, created=None):
+def _allow_open_files(count):
+    """Raise the soft open-file limit where outputs held open could exceed it (POSIX)."""
+    try:
+        import resource
+    except ImportError:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = count + 64  # inputs, pipes and standard streams
+    if soft == resource.RLIM_INFINITY or soft >= want:
+        return
+    if hard != resource.RLIM_INFINITY:
+        want = min(want, hard)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (OSError, ValueError):
+        pass  # opening an output then fails with exit 1 and rollback
+
+
+def render(dst, pcm, channels, rate, total, start, n, keep=None, fade=0, *, created, allow_interrupts=nullcontext):
     """Write the window as a 16-bit WAV."""
-    out = _render_pcm(pcm, channels, total, start, n, keep, fade)
+    with allow_interrupts():
+        out = _render_pcm(pcm, channels, total, start, n, keep, fade)
     # Exclusive creation protects a file that appears after the output checks.
-    with open_output(dst, "xb", created) as file, wave.open(file, "wb") as wf:
+    file = open_output(dst, "xb", created)
+    with wave.open(file, "wb") as wf:
+        # Wave_write.close() needs these fields even when unwinding an interrupted write.
         wf.setnchannels(channels)
         wf.setsampwidth(2)
         wf.setframerate(rate)
-        wf.writeframes(out.tobytes())
+        with allow_interrupts():
+            wf.writeframes(out.tobytes())
+    with allow_interrupts():
+        file.flush()
 
 
 def main(argv=None):
@@ -792,67 +1045,97 @@ def main(argv=None):
             results.append(result)
         check_overlaps(results, shots, source, channels, audible, min_warning_gap, rate)
     except InputError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        _stderr(f"ERROR: {exc}")
         return 2
 
     created = []
-    if not opts.dry_run:
+    output_scope = nullcontext(nullcontext) if opts.dry_run else _defer_output_signals()
+    output_error = None
+    with output_scope as allow_interrupts:
         try:
-            os.makedirs(opts.out, exist_ok=True)
-            for r in results:
-                f = r["samples"]
-                vfile = f"{r['_file_id']}_vocal.wav"
-                render(os.path.join(opts.out, vfile), pcm, channels, rate, total, f["window_start"], r["length_s"] * rate,
-                       keep=(f["keep_from"], f["keep_to"]), fade=fade, created=created)
-                r["vocal_file"] = vfile
-                if opts.mix:
-                    mfile = f"{r['_file_id']}_mix.wav"
-                    mix_start = -(-f["window_start"] * mix_rate // rate)  # first mix sample at or after
-                    render(os.path.join(opts.out, mfile), mix_pcm, mix_channels, mix_rate, len(mix_pcm) // mix_channels, mix_start,
-                           r["length_s"] * mix_rate, created=created)
-                    r["mix_file"] = mfile
-        except (OSError, wave.Error) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            rollback_outputs(created)
-            return 1
-    for r in results:
-        for key in ("_file_id", "_line"):
-            r.pop(key, None)
+            try:
+                if not opts.dry_run:
+                    with allow_interrupts():
+                        os.makedirs(opts.out, exist_ok=True)
+                        _allow_open_files(len(results) * (2 if opts.mix else 1) + 1)
+                    for r in results:
+                        f = r["samples"]
+                        vfile = f"{r['_file_id']}_vocal.wav"
+                        render(os.path.join(opts.out, vfile), pcm, channels, rate, total, f["window_start"], r["length_s"] * rate,
+                               keep=(f["keep_from"], f["keep_to"]), fade=fade, created=created,
+                               allow_interrupts=allow_interrupts)
+                        r["vocal_file"] = vfile
+                        if opts.mix:
+                            mfile = f"{r['_file_id']}_mix.wav"
+                            mix_start = -(-f["window_start"] * mix_rate // rate)  # first mix sample at or after
+                            render(os.path.join(opts.out, mfile), mix_pcm, mix_channels, mix_rate,
+                                   len(mix_pcm) // mix_channels, mix_start, r["length_s"] * mix_rate, created=created,
+                                   allow_interrupts=allow_interrupts)
+                            r["mix_file"] = mfile
+                with allow_interrupts():
+                    for r in results:
+                        for key in ("_file_id", "_line"):
+                            r.pop(key, None)
 
-    report = {
-        "vocal": os.path.realpath(opts.vocal),
-        "mix": os.path.realpath(opts.mix) if opts.mix else None,
-        "sample_rate": rate,
-        "channels": channels,
-        "duration_s": round(total / rate, DURATION_DECIMALS),
-        "settings": {"lead": opts.lead, "noise_db": opts.noise, "min_silence": opts.min_silence,
-                     "search": opts.search, "tail": opts.tail, "pre_keep": opts.pre_keep,
-                     "fade": opts.fade, "dry_run": opts.dry_run},
-        "shots": results,
-        "warning_count": len(file_warnings) + sum(len(r["warnings"]) for r in results),
-    }
-    if file_warnings:  # file-level warnings; the key is absent when there are none
-        report["warnings"] = file_warnings
-    text = json.dumps(report, ensure_ascii=False, indent=2)
+                    report = {
+                        "vocal": os.path.realpath(opts.vocal),
+                        "mix": os.path.realpath(opts.mix) if opts.mix else None,
+                        "sample_rate": rate,
+                        "channels": channels,
+                        "duration_s": round(total / rate, DURATION_DECIMALS),
+                        "settings": {"lead": opts.lead, "noise_db": opts.noise, "min_silence": opts.min_silence,
+                                     "search": opts.search, "tail": opts.tail, "pre_keep": opts.pre_keep,
+                                     "fade": opts.fade, "dry_run": opts.dry_run},
+                        "shots": results,
+                        "warning_count": len(file_warnings) + sum(len(r["warnings"]) for r in results),
+                    }
+                    if file_warnings:  # file-level warnings; the key is absent when there are none
+                        report["warnings"] = file_warnings
+                    text = json.dumps(report, ensure_ascii=False, indent=2)
+                if not opts.dry_run:
+                    f = open_output(os.path.join(opts.out, "windows.json"), "x", created, encoding="utf-8", newline="\n")
+                    with allow_interrupts():
+                        f.write(text + "\n")
+                        f.flush()
+                    close_outputs(created)
+            finally:
+                if created:
+                    rollback_outputs(created)
+        except (OSError, wave.Error, UnicodeError) as exc:
+            # This error maps to an exit code. A signal delivered after rollback can still interrupt the run.
+            output_error = exc
+    if output_error is not None:
+        _stderr(f"ERROR: {output_error}")
+        return 1
     if opts.dry_run:
         print(text)
     else:
-        try:
-            with open_output(os.path.join(opts.out, "windows.json"), "x", created,
-                             encoding="utf-8", newline="\n") as f:
-                f.write(text + "\n")
-        except (OSError, UnicodeError) as exc:
-            print(f"ERROR: {exc}", file=sys.stderr)
-            rollback_outputs(created)
-            return 1
         print(f"wrote {len(results)} shot(s), {report['warning_count']} warning(s) -> {opts.out}")
     for wn in file_warnings:
-        print(f"WARN - {wn['code']}: {wn['message']}", file=sys.stderr)
+        _stderr(f"WARN - {wn['code']}: {wn['message']}")
     for r in results:
         for wn in r["warnings"]:
-            print(f"WARN {r['id']} {wn['code']}: {wn['message']}", file=sys.stderr)
+            _stderr(f"WARN {r['id']} {wn['code']}: {wn['message']}")
     return 0
 
 
+def _drop_failing_stderr():
+    """Let the exit code stand when stderr cannot be written.
+
+    A failed write stays in the stderr buffer, and a flush that fails at interpreter exit turns any exit
+    code into 120. Nothing can be shown on such a stream, so it is dropped before exit.
+    """
+    if sys.stderr is None:
+        return
+    try:
+        sys.stderr.flush()
+    except (OSError, ValueError):
+        sys.stderr = None
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        code = main()
+    finally:  # also for argparse usage errors, which exit with 2 from main()
+        _drop_failing_stderr()
+    sys.exit(code)
