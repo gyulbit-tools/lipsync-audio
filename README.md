@@ -228,3 +228,4 @@ The tests use synthetic audio made with ffmpeg lavfi (sine segments and silence)
 ## License
 
 MIT. See [LICENSE](LICENSE).
+Instagram: [@gyulbit.music](https://www.instagram.com/gyulbit.music/)

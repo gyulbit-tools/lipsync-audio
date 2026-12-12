@@ -228,3 +228,4 @@ ffmpeg lavfi 합성 오디오(사인파 구간과 무음)와 시험이 직접 �
 ## 라이선스
 
 MIT. [LICENSE](LICENSE)를 봐요.
+인스타그램: [@gyulbit.music](https://www.instagram.com/gyulbit.music/)
